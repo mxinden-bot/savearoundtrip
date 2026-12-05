@@ -66,6 +66,22 @@ function settledVersions(byVersion) {
   return vs.slice(-RELEASE_VERSIONS);
 }
 
+// A histogram with more than half its samples in one bucket is broken
+// telemetry, not a real distribution (Firefox 160 reported one for
+// networking_http_3_rtt and network_sup_http3_tcp_connection).
+function plausible(h) {
+  const vals = Object.values(h);
+  const tot = vals.reduce((a, b) => a + b, 0);
+  return tot > 0 && Math.max(...vals) <= 0.5 * tot;
+}
+
+// The newest settled version whose histograms all look plausible.
+function newestPlausible(...byVs) {
+  const ok = settledVersions(byVs[0]).filter((v) => byVs.every((m) => m.get(v) && plausible(m.get(v).non_norm_histogram)));
+  if (!ok.length) throw new Error("no plausible version");
+  return ok.pop();
+}
+
 // Per-request share of each label: GLAM's non-normalized histogram counts
 // every request, so this matches what Firefox actually sent.
 function labelShares(row) {
@@ -93,7 +109,7 @@ async function releaseHttpVersion() {
 async function releaseRttCdf() {
   const rows = (await query("networking_http_3_rtt", "version", "release")).filter((r) => !r.metric_key && r.non_norm_histogram);
   const byV = new Map(rows.map((r) => [r.version, r]));
-  const v = settledVersions(byV).pop();
+  const v = newestPlausible(byV);
   const h = byV.get(v).non_norm_histogram;
   const ks = Object.keys(h).map(Number).sort((a, b) => a - b);
   const tot = ks.reduce((t, k) => t + h[k], 0);
@@ -111,10 +127,15 @@ async function releaseRttCdf() {
 // pooled over connections: TCP + TLS for HTTP/2 vs the QUIC handshake for
 // HTTP/3, each as a cumulative curve [upper bound in ms, share %] (ns -> ms).
 async function releaseSetupCdf() {
-  const curve = async (probe, key) => {
+  const byVersion = async (probe, key) => {
     const rows = (await query(probe, "version", "release")).filter((r) => r.metric_key === key && r.non_norm_histogram);
-    const byV = new Map(rows.map((r) => [r.version, r]));
-    const v = settledVersions(byV).pop();
+    return new Map(rows.map((r) => [r.version, r]));
+  };
+  const tcpByV = await byVersion("network_sup_http3_tcp_connection", "supports_http3_page");
+  const quicByV = await byVersion("network_http3_tls_handshake", "uses_http3_page");
+  // both curves from the same version
+  const v = newestPlausible(tcpByV, quicByV);
+  const curve = (byV) => {
     const h = byV.get(v).non_norm_histogram;
     const ks = Object.keys(h).map(Number).sort((a, b) => a - b);
     const tot = ks.reduce((t, k) => t + h[k], 0);
@@ -127,9 +148,7 @@ async function releaseSetupCdf() {
     const at = (q) => (cdf.find((p) => p[1] >= q) || cdf[cdf.length - 1])[0];
     return { version: String(v), p50: at(50), p95: at(95), cdf: cdf.filter(([ms]) => ms >= 1 && ms <= 6000) };
   };
-  const tcp = await curve("network_sup_http3_tcp_connection", "supports_http3_page");
-  const quic = await curve("network_http3_tls_handshake", "uses_http3_page");
-  return { version: tcp.version, tcp, quic };
+  return { version: String(v), tcp: curve(tcpByV), quic: curve(quicByV) };
 }
 
 async function fetchRelease(prev) {
